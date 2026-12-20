@@ -1,4 +1,3 @@
-export const COMPACT_LANGUAGE = "en-small";
 export const COMPACT_MODEL = "phonon-4.5m-en";
 export const COMPACT_WEIGHTS =
   "https://raw.githubusercontent.com/blixt/phonon/46d847e591ff4783945a29f7d2f8d8f28e42240e/docs/small/models/4.5.gz";
@@ -18,12 +17,16 @@ export const COMPACT_VOICES = [
   ["GgfEkEJtxZR7gnpy.ba7a5a45@300", "Freya"],
   ["_6Aslh2DxfmnRLmP.ba7a5a45@300", "Russell"],
   ["dME3IWyZBvmh1n1q.ba7a5a45@300", "Toby"],
-].map(([id, name]) => ({ id, name, language: COMPACT_LANGUAGE }));
+].map(([id, name]) => ({ id, name, language: "en" }));
 
 export const COMPACT_DEFAULT = COMPACT_VOICES[1].id;
 
-export function supportsCompactPhonon() {
-  return "Float16Array" in globalThis && "DecompressionStream" in globalThis;
+export function shouldUseCompactModel(language: string) {
+  return (
+    language === "en" &&
+    "Float16Array" in globalThis &&
+    "DecompressionStream" in globalThis
+  );
 }
 
 interface CompactEngine {

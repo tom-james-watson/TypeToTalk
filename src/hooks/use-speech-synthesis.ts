@@ -4,12 +4,10 @@ import { loadPhonon, type PhononClient } from "../lib/phonon-client";
 
 import {
   COMPACT_CACHE,
-  COMPACT_DEFAULT,
-  COMPACT_LANGUAGE,
   COMPACT_MODEL,
   COMPACT_VOICES,
   COMPACT_WEIGHTS,
-  supportsCompactPhonon,
+  shouldUseCompactModel,
 } from "../lib/compact-phonon";
 
 export interface HistoryItem {
@@ -64,13 +62,14 @@ const LANGUAGES = [
  * voice for English set to a region outside North America, else an American one.
  */
 function getDefaultVoice(code: string) {
-  if (code === COMPACT_LANGUAGE) return "Tilly";
   if (code === "en") {
     const locale = navigator.languages?.find((language) =>
       language.toLowerCase().startsWith("en"),
     );
     const region = locale ? getRegionCode(locale) : null;
-    if (region && region !== "US" && region !== "CA") return "Teddy";
+    if (region && region !== "US" && region !== "CA") {
+      return shouldUseCompactModel(code) ? "Tilly" : "Teddy";
+    }
   }
   return LANGUAGES.find((language) => language.code === code)?.defaultVoice;
 }
@@ -252,11 +251,9 @@ export function useSpeechSynthesis() {
   const [preferences, setPreferences] = useState<Preferences>(() => {
     const saved = readStoredJSON("phonon-preferences", DEFAULT_PREFERENCES);
     return {
-      language:
-        (supportsCompactPhonon() && saved.language === COMPACT_LANGUAGE) ||
-        LANGUAGES.some((language) => language.code === saved.language)
-          ? saved.language
-          : "en",
+      language: LANGUAGES.some((language) => language.code === saved.language)
+        ? saved.language
+        : "en",
       voice: saved.voice,
       speed: SPEED_OPTIONS.includes(saved.speed) ? saved.speed : 1,
     };
@@ -269,14 +266,14 @@ export function useSpeechSynthesis() {
   const [needsDownload, setNeedsDownload] = useState<boolean | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState("");
-  const isCompact = preferences.language === COMPACT_LANGUAGE;
+  const isCompact = shouldUseCompactModel(preferences.language);
   const voiceOptions = isCompact
     ? COMPACT_VOICES.map((voice) => ({
         id: voice.id,
         label: voice.name,
         language: "en",
         description: "",
-        isDefault: voice.id === COMPACT_DEFAULT,
+        isDefault: voice.name === getDefaultVoice("en"),
         isCharacter: false,
       }))
     : voiceCatalog.filter(
@@ -286,18 +283,13 @@ export function useSpeechSynthesis() {
       );
   const languageOptions: LanguageOption[] = LANGUAGES.map((language) => ({
     ...language,
-    count: voiceCatalog.filter(
-      (voice) =>
-        normalizeLocale(voice.language).split("-")[0] === language.code,
-    ).length,
+    count: shouldUseCompactModel(language.code)
+      ? COMPACT_VOICES.length
+      : voiceCatalog.filter(
+          (voice) =>
+            normalizeLocale(voice.language).split("-")[0] === language.code,
+        ).length,
   }));
-  if (supportsCompactPhonon()) {
-    languageOptions.splice(1, 0, {
-      code: COMPACT_LANGUAGE,
-      label: "English (small download)",
-      count: COMPACT_VOICES.length,
-    });
-  }
   const modelsRef = useRef(new Map<boolean, Promise<PhononClient>>());
   const audioRef = useRef<AudioContext | null>(null);
   const sourcesRef = useRef(new Set<AudioBufferSourceNode>());
@@ -354,7 +346,7 @@ export function useSpeechSynthesis() {
     if (existing) return existing;
     const isCurrent = () =>
       mountedRef.current &&
-      (preferencesRef.current.language === COMPACT_LANGUAGE) === compact;
+      shouldUseCompactModel(preferencesRef.current.language) === compact;
     const pending = loadPhonon({
       model: compact ? COMPACT_MODEL : MODEL,
       progress: (percent) => {
@@ -386,7 +378,7 @@ export function useSpeechSynthesis() {
     setStatus({ progress: null });
     const isCurrent = () =>
       mountedRef.current &&
-      (preferencesRef.current.language === COMPACT_LANGUAGE) === isCompact;
+      shouldUseCompactModel(preferencesRef.current.language) === isCompact;
 
     if (!isCompact) {
       void loadVoiceCatalog()
@@ -458,7 +450,7 @@ export function useSpeechSynthesis() {
       await previous;
       if (controller.signal.aborted) return;
       const prefs = preferencesRef.current;
-      const compact = prefs.language === COMPACT_LANGUAGE;
+      const compact = shouldUseCompactModel(prefs.language);
       const model = await loadModel(compact);
       if (controller.signal.aborted) return;
       const availableVoices = model.voices.filter(
@@ -579,7 +571,7 @@ export function useSpeechSynthesis() {
     };
     previewRef.current = preview;
     const { language, speed } = preferencesRef.current;
-    const compact = language === COMPACT_LANGUAGE;
+    const compact = shouldUseCompactModel(language);
     const key = `${compact}|${voice.id}|${speed}`;
     let nextTime = 0;
     let pending = 0;
