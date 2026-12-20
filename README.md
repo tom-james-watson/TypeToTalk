@@ -20,3 +20,9 @@ Live app: [type-to-talk.tomjwatson.com](https://type-to-talk.tomjwatson.com/)
 
 ![Type To Talk conversation screen screenshot](./screenshots/convo-light.png#gh-light-mode-only)
 ![Type To Talk conversation screen screenshot](./screenshots/convo-dark.png#gh-dark-mode-only)
+
+## Smaller English download
+
+In voice settings, choose **English (small download)** for the local Phonon 4.5M model. It has nine built-in voices and downloads a roughly 6 MB compressed model file, separately from the multilingual model. The regular English option, other languages, and saved preferences are unchanged. The smaller model requires a browser with WebGPU and Float16Array support. Speed changes in this mode also affect pitch, and pronunciation can differ from the larger model.
+
+The bundled runtime and pinned model download are from [blixt/phonon at 46d847e](https://github.com/blixt/phonon/tree/46d847e591ff4783945a29f7d2f8d8f28e42240e/docs/small). See the [credits](./public/phonon-small/credits.txt), [runtime license](./public/phonon-small/LICENSE), and [Gradium model card](https://huggingface.co/gradium/phonon-4.5m-en-9voices) for the non-commercial model terms.

@@ -2,6 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPlaybackBuffer } from "../lib/playback-buffer";
 import { loadPhonon, type PhononClient } from "../lib/phonon-client";
 
+import {
+  COMPACT_CACHE,
+  COMPACT_DEFAULT,
+  COMPACT_LANGUAGE,
+  COMPACT_MODEL,
+  COMPACT_VOICES,
+  COMPACT_WEIGHTS,
+  supportsCompactPhonon,
+} from "../lib/compact-phonon";
+
 export interface HistoryItem {
   id: number;
   text: string;
@@ -54,6 +64,7 @@ const LANGUAGES = [
  * voice for English set to a region outside North America, else an American one.
  */
 function getDefaultVoice(code: string) {
+  if (code === COMPACT_LANGUAGE) return "Tilly";
   if (code === "en") {
     const locale = navigator.languages?.find((language) =>
       language.toLowerCase().startsWith("en"),
@@ -180,8 +191,13 @@ const PREVIEW_PHRASES: Record<string, (name: string) => string> = {
 };
 
 /** Whether the model is already in the browser cache, so loading needs no download. */
-async function hasCachedModel() {
+async function hasCachedModel(compact: boolean) {
   try {
+    if (compact) {
+      return !!(await (
+        await caches.open(COMPACT_CACHE)
+      ).match(COMPACT_WEIGHTS));
+    }
     const { MODELS } = await import("phonon-webgpu");
     const cache = await caches.open("phonon-webgpu");
     return !!(await cache.match(MODELS[MODEL].weights));
@@ -236,9 +252,11 @@ export function useSpeechSynthesis() {
   const [preferences, setPreferences] = useState<Preferences>(() => {
     const saved = readStoredJSON("phonon-preferences", DEFAULT_PREFERENCES);
     return {
-      language: LANGUAGES.some((language) => language.code === saved.language)
-        ? saved.language
-        : "en",
+      language:
+        (supportsCompactPhonon() && saved.language === COMPACT_LANGUAGE) ||
+        LANGUAGES.some((language) => language.code === saved.language)
+          ? saved.language
+          : "en",
       voice: saved.voice,
       speed: SPEED_OPTIONS.includes(saved.speed) ? saved.speed : 1,
     };
@@ -251,10 +269,21 @@ export function useSpeechSynthesis() {
   const [needsDownload, setNeedsDownload] = useState<boolean | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState("");
-  const voiceOptions = voiceCatalog.filter(
-    (voice) =>
-      normalizeLocale(voice.language).split("-")[0] === preferences.language,
-  );
+  const isCompact = preferences.language === COMPACT_LANGUAGE;
+  const voiceOptions = isCompact
+    ? COMPACT_VOICES.map((voice) => ({
+        id: voice.id,
+        label: voice.name,
+        language: "en",
+        description: "",
+        isDefault: voice.id === COMPACT_DEFAULT,
+        isCharacter: false,
+      }))
+    : voiceCatalog.filter(
+        (voice) =>
+          normalizeLocale(voice.language).split("-")[0] ===
+          preferences.language,
+      );
   const languageOptions: LanguageOption[] = LANGUAGES.map((language) => ({
     ...language,
     count: voiceCatalog.filter(
@@ -262,7 +291,14 @@ export function useSpeechSynthesis() {
         normalizeLocale(voice.language).split("-")[0] === language.code,
     ).length,
   }));
-  const modelRef = useRef<Promise<PhononClient> | null>(null);
+  if (supportsCompactPhonon()) {
+    languageOptions.splice(1, 0, {
+      code: COMPACT_LANGUAGE,
+      label: "English (small download)",
+      count: COMPACT_VOICES.length,
+    });
+  }
+  const modelsRef = useRef(new Map<boolean, Promise<PhononClient>>());
   const audioRef = useRef<AudioContext | null>(null);
   const sourcesRef = useRef(new Set<AudioBufferSourceNode>());
   const queueRef = useRef<HistoryItem[]>([]);
@@ -312,68 +348,89 @@ export function useSpeechSynthesis() {
     };
   }, []);
 
-  const loadModel = useCallback(() => {
-    if (!modelRef.current) {
-      setStatus({ progress: null });
-      modelRef.current = loadPhonon({
-        model: MODEL,
-        progress: (percent) => {
-          if (mountedRef.current) setStatus({ progress: percent });
-        },
-      })
-        .then(async (model) => {
+  const loadModel = useCallback((compact: boolean) => {
+    const models = modelsRef.current;
+    const existing = models.get(compact);
+    if (existing) return existing;
+    const isCurrent = () =>
+      mountedRef.current &&
+      (preferencesRef.current.language === COMPACT_LANGUAGE) === compact;
+    const pending = loadPhonon({
+      model: compact ? COMPACT_MODEL : MODEL,
+      progress: (percent) => {
+        if (isCurrent()) setStatus({ progress: percent });
+      },
+    })
+      .then(async (model) => {
+        if (!compact)
           await prepareDefaultVoices(model, preferencesRef.current.voice);
-          if (mountedRef.current) {
-            setIsReady(true);
-            setStatus(null);
+        void model.lost.then(() => {
+          models.delete(compact);
+          if (isCurrent()) {
+            setIsReady(false);
+            setError("Your voice connection was interrupted. Please retry.");
           }
-          void model.lost.then(() => {
-            modelRef.current = null;
-            if (mountedRef.current) {
-              setIsReady(false);
-              setError("Your voice connection was interrupted. Please retry.");
-            }
-          });
-          return model;
-        })
-        .catch((reason: unknown) => {
-          modelRef.current = null;
-          throw reason;
         });
-    }
-    return modelRef.current;
+        return model;
+      })
+      .catch((reason: unknown) => {
+        models.delete(compact);
+        throw reason;
+      });
+    models.set(compact, pending);
+    return pending;
   }, []);
 
   const retryPreparation = useCallback(() => {
     setError("");
-    void Promise.all([
-      loadVoiceCatalog().then((voices) => {
-        if (mountedRef.current) setVoiceOptions(voices);
-      }),
-      loadModel(),
-    ]).catch((reason: unknown) => {
-      console.error("Voice preparation failed", reason);
-      if (mountedRef.current) {
+    setStatus({ progress: null });
+    const isCurrent = () =>
+      mountedRef.current &&
+      (preferencesRef.current.language === COMPACT_LANGUAGE) === isCompact;
+
+    if (!isCompact) {
+      void loadVoiceCatalog()
+        .then((voices) => {
+          if (mountedRef.current) setVoiceOptions(voices);
+        })
+        .catch((reason: unknown) =>
+          console.error("Voice catalogue failed", reason),
+        );
+    }
+    void loadModel(isCompact)
+      .then(() => {
+        if (!isCurrent()) return;
+        setIsReady(true);
+        setStatus(null);
+      })
+      .catch((reason: unknown) => {
+        console.error("Voice preparation failed", reason);
+        if (!isCurrent()) return;
         setStatus(null);
         setError("Couldn’t load voices.");
-      }
-    });
-  }, [loadModel]);
+      });
+  }, [isCompact, loadModel]);
 
   useEffect(() => {
+    let active = true;
+    setIsReady(false);
+    setNeedsDownload(null);
     void supportsWebGPU().then((supported) => {
-      if (!mountedRef.current) return;
+      if (!active) return;
       if (!supported) {
         setUnsupported(true);
         setStatus(null);
         return;
       }
-      void hasCachedModel().then((cached) => {
-        if (mountedRef.current) setNeedsDownload(!cached);
+      void hasCachedModel(isCompact).then((cached) => {
+        if (active) setNeedsDownload(!cached);
       });
       retryPreparation();
     });
-  }, [retryPreparation]);
+    return () => {
+      active = false;
+    };
+  }, [isCompact, retryPreparation]);
 
   const playNextInQueue = () => {
     if (currentIdRef.current !== null) return;
@@ -401,7 +458,8 @@ export function useSpeechSynthesis() {
       await previous;
       if (controller.signal.aborted) return;
       const prefs = preferencesRef.current;
-      const model = await loadModel();
+      const compact = prefs.language === COMPACT_LANGUAGE;
+      const model = await loadModel(compact);
       if (controller.signal.aborted) return;
       const availableVoices = model.voices.filter(
         (voice) => voice.language === prefs.language,
@@ -410,13 +468,16 @@ export function useSpeechSynthesis() {
 
       const voice = availableVoices.some((voice) => voice.id === prefs.voice)
         ? prefs.voice
-        : (defaultVoice ?? model.defaultVoice);
+        : (availableVoices.find((option) => option.name === defaultVoice)?.id ??
+          model.defaultVoice);
       const play = (samples: Float32Array) => {
         if (controller.signal.aborted) return;
         const buffer = context.createBuffer(1, samples.length, 24000);
         buffer.getChannelData(0).set(samples);
         const source = context.createBufferSource();
         source.buffer = buffer;
+        const rate = compact ? prefs.speed : 1;
+        source.playbackRate.value = rate;
         source.connect(context.destination);
         sourcesRef.current.add(source);
         pending++;
@@ -428,11 +489,11 @@ export function useSpeechSynthesis() {
         };
         nextTime = Math.max(nextTime, context.currentTime + 0.02);
         source.start(nextTime);
-        nextTime += buffer.duration;
+        nextTime += buffer.duration / rate;
       };
 
       const cache = speechCacheRef.current;
-      const key = `${voice}|${prefs.speed}|${item.text}`;
+      const key = `${compact}|${voice}|${prefs.speed}|${item.text}`;
       const cached = cache.get(key);
       if (cached) {
         cache.delete(key);
@@ -518,7 +579,8 @@ export function useSpeechSynthesis() {
     };
     previewRef.current = preview;
     const { language, speed } = preferencesRef.current;
-    const key = `${voice.id}|${speed}`;
+    const compact = language === COMPACT_LANGUAGE;
+    const key = `${compact}|${voice.id}|${speed}`;
     let nextTime = 0;
     let pending = 0;
     let generated = false;
@@ -531,6 +593,8 @@ export function useSpeechSynthesis() {
       buffer.getChannelData(0).set(samples);
       const source = context.createBufferSource();
       source.buffer = buffer;
+      const rate = compact ? speed : 1;
+      source.playbackRate.value = rate;
       source.connect(context.destination);
       sources.add(source);
       pending++;
@@ -543,7 +607,7 @@ export function useSpeechSynthesis() {
       nextTime = Math.max(nextTime, context.currentTime + 0.02);
       source.start(nextTime);
       preview.start ??= nextTime;
-      nextTime += buffer.duration;
+      nextTime += buffer.duration / rate;
       preview.end = nextTime;
       setPreviewing({ voiceId: voice.id, status: "playing" });
     };
@@ -561,7 +625,7 @@ export function useSpeechSynthesis() {
       // The model has shared GPU state: wait for other synthesis to settle.
       await previous;
       if (controller.signal.aborted) return;
-      const model = await loadModel();
+      const model = await loadModel(compact);
       if (controller.signal.aborted) return;
       const phrase = (PREVIEW_PHRASES[language] ?? PREVIEW_PHRASES.en)(
         voice.label,
